@@ -4,6 +4,9 @@ import { isSkillName, isVersion } from './skills.js';
 
 const invalid = (message) => new CliError(message, 1, 'invalid_response');
 
+const safeInstall = (value) => (typeof value === 'string' && value.trim() && !/[\0\r\n]/.test(value) ? value.trim() : null);
+const EXTERNAL_FREE = { 'oil-video': 'npx skills add oil-oil/oil-video' };
+
 // store.md 规定了字段，但尚未规定目录的 JSON 外层和免费/付费字段的形状。
 export function normalizeCatalog(data) {
   const products = Array.isArray(data) ? data : data?.products ?? data?.catalog;
@@ -19,7 +22,13 @@ export function normalizeCatalog(data) {
       const name = typeof variant === 'string' ? variant : variant.skill;
       if (!isSkillName(name) || names.has(name)) throw invalid(t('catalogInvalidSkill'));
       names.add(name);
-      item[type] = { skill: name };
+      const installCmd = type === 'free'
+        ? safeInstall(typeof variant === 'object' ? variant.install : undefined)
+          || safeInstall(Array.isArray(product.products) ? product.products.find((p) => p?.skill === name)?.install : undefined)
+          || EXTERNAL_FREE[name]
+          || null
+        : null;
+      item[type] = installCmd ? { skill: name, install: installCmd } : { skill: name };
     }
     const rawIncluded = product.included ?? [];
     if (!Array.isArray(rawIncluded)) throw invalid(t('catalogInvalidSkill'));
@@ -44,6 +53,8 @@ export const findSkill = (catalog, name) => {
 };
 
 export const DEFAULT_API = 'https://ui.oiloil.org';
+export const VIDEO_API = 'https://video.oiloil.org';
+const VIDEO_SKILLS = new Set(['oil-video', 'oil-video-pro']);
 export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 300_000;
 const MAX_DOWNLOAD_TIMEOUT_MS = 86_400_000;
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -74,10 +85,16 @@ export function validateDownloadTarget(location, baseAddress) {
 }
 
 // 接口地址：只允许 HTTPS，HTTP 只留给本机调试，免得令牌明文发出去
-export function apiBase(env = process.env) {
+export function apiBase(env = process.env, skill = null, site = null) {
+  let raw;
+  if (site === 'video') raw = env.OIL_VIDEO_API || VIDEO_API;
+  else if (site === 'ui') raw = env.OIL_API || DEFAULT_API;
+  else if (site !== null && site !== undefined) throw new CliError(t('unknownSite', { site }), 2, 'usage');
+  else if (skill && VIDEO_SKILLS.has(skill)) raw = env.OIL_VIDEO_API || env.OIL_API || VIDEO_API;
+  else raw = env.OIL_API || DEFAULT_API;
   let url;
   try {
-    url = new URL(env.OIL_API || DEFAULT_API);
+    url = new URL(raw);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
   } catch { throw new CliError(t('invalidApi'), 2, 'invalid_api'); }
   if (url.protocol === 'http:' && !LOCAL_HOSTS.has(url.hostname)) throw new CliError(t('insecureApi'), 2, 'invalid_api');
@@ -85,8 +102,8 @@ export function apiBase(env = process.env) {
 }
 
 export class Client {
-  constructor(signal = new AbortController().signal) {
-    this.base = apiBase();
+  constructor(signal = new AbortController().signal, skill = null, site = null) {
+    this.base = apiBase(process.env, skill, site);
     this.signal = signal;
     this.lang = language().lang;
     this.explicitLanguage = language().explicit;

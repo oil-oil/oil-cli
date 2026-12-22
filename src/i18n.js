@@ -23,11 +23,13 @@ export const dictionary = {
   helpDsh: ['DeepSeek Harness 默认共用 ~/.agents/skills；--to dsh 指向 ~/.dsh/skills。扫描和更新包含用户级 ~/.dsh/skills 与项目级 .dsh/skills。', 'DeepSeek Harness shares ~/.agents/skills by default; --to dsh targets ~/.dsh/skills. Discovery and updates include user-level ~/.dsh/skills and project-level .dsh/skills.'],
   helpWorkBuddy: ['WorkBuddy 使用 ~/.workbuddy/skills；不自动扫描项目级 .workbuddy/skills。', 'WorkBuddy uses ~/.workbuddy/skills; project-level .workbuddy/skills is not scanned automatically.'],
   helpYes: ['--yes 跳过确认；安装或更新 Oil UI Pro 自动移除同一 Agent 的开源版。', '--yes skips confirmations. Installing or updating Oil UI Pro automatically removes the open source version from the same Agent.'],
-  helpJson: ['--json 输出 JSON；登录和付款等待输出 JSON Lines。CI 需要 OIL_TOKEN。', '--json outputs JSON; sign-in and payment waits use JSON Lines. CI requires OIL_TOKEN.'],
+  helpSite: ['--site ui|video  指定站点（按 Skill 自动选择，其他命令默认 ui）。', '--site ui|video  Select store site (auto-selected by skill; defaults to ui).'],
+  helpJson: ['--json 输出 JSON；登录和付款等待输出 JSON Lines。CI 需要 OIL_TOKEN（Oil Video 需要 OIL_VIDEO_TOKEN）。', '--json outputs JSON; sign-in and payment waits use JSON Lines. CI requires OIL_TOKEN (OIL_VIDEO_TOKEN for Oil Video).'],
   helpLang: ['语言优先级：--lang > OIL_LANG > LC_ALL > LC_MESSAGES > LANG；默认中文。', 'Language priority: --lang > OIL_LANG > LC_ALL > LC_MESSAGES > LANG; defaults to Chinese.'],
   missingArgument: ['{flag} 缺少值。', '{flag} requires a value.'],
   duplicateArgument: ['{flag} 只能写一次。', '{flag} can only be used once.'],
   unknownArgument: ['存在未知参数，请运行 {command} help。', 'Unknown option. Run {command} help.'],
+  unknownSite: ['未知站点：{site}，可选 ui 或 video。', 'Unknown site: {site}. Choose ui or video.'],
   versionUsage: ['--version 请单独使用，可加 --json、--yes 和 --lang。', 'Use --version on its own, with optional --json, --yes, and --lang.'],
   unknownCommand: ['未知命令，请运行 {command} help。', 'Unknown command. Run {command} help.'],
   missingSkill: ['{action} 需要 Skill 名，请运行 {command} list。', '{action} requires a skill name. Run {command} list.'],
@@ -101,6 +103,7 @@ export const dictionary = {
   installLater: ['以后安装：{next}', 'Install later: {next}'],
   revokeWarning: ['未能撤销服务端令牌：{message} 可到 {url} 撤销。', 'Could not revoke the access token: {message} Revoke it at {url}.'],
   tokenEnvWarning: ['OIL_TOKEN 仍在环境里，请取消该环境变量。', 'OIL_TOKEN is still set. Unset it to finish signing out.'],
+  tokenEnvWarningVideo: ['OIL_VIDEO_TOKEN 仍在环境里，请取消该环境变量。', 'OIL_VIDEO_TOKEN is still set. Unset it to finish signing out.'],
   revoked: ['已撤销令牌，并删除本机配置。', 'Access token revoked and local configuration removed.'],
   configRemoved: ['已删除本机配置。', 'Local configuration removed.'],
   portalOpened: ['已打开购买管理：{url}', 'Purchase management opened: {url}'],
@@ -122,7 +125,9 @@ export const dictionary = {
   invalidLogin: ['登录信息不完整，请重试。', 'Sign-in details are incomplete. Please retry.'],
   deniedDevice: ['你拒绝了这次登录，请重新运行 {command} login。', 'You denied this sign-in. Run {command} login again.'],
   ciLogin: ['CI 环境需要设置 OIL_TOKEN，或先运行 {command} login --token <令牌>。', 'Set OIL_TOKEN in CI, or first run {command} login --token <access-token>.'],
+  ciLoginVideo: ['CI 环境需要设置 OIL_VIDEO_TOKEN，或先运行 {command} login --site video --token <令牌>。', 'Set OIL_VIDEO_TOKEN in CI, or first run {command} login --site video --token <access-token>.'],
   tokenPriority: ['OIL_TOKEN 优先于本机配置；使用新保存的令牌时请取消该环境变量。', 'OIL_TOKEN takes priority over local configuration. Unset it to use the newly saved access token.'],
+  tokenPriorityVideo: ['OIL_VIDEO_TOKEN 优先于本机配置；使用新保存的令牌时请取消该环境变量。', 'OIL_VIDEO_TOKEN takes priority over local configuration. Unset it to use the newly saved access token.'],
   loggedIn: ['已登录：{email}', 'Signed in: {email}'],
   loginSaved: ['登录信息已保存。', 'Sign-in saved.'],
   pendingPayment: ['请用户在浏览器打开 {url} 完成付款，付完后再运行一次刚才的命令。重新运行会沿用这个付款页面，不会重复收费。', 'Ask the user to open {url} and pay, then run the same command again. Rerunning reuses this payment page and will not charge twice.'],
@@ -134,6 +139,8 @@ export const dictionary = {
   freeInstall: ['开源版的安装命令：{next}', ' Open-source install command: {next}'],
   paymentWait: ['等待购买生效，每 3 秒检查一次；最长等待 {duration}，按 Ctrl+C 取消。', 'Checking your purchase every 3 seconds for up to {duration}; press Ctrl+C to cancel.'],
   expiredCheckout: ['付款页面已过期，请重新运行刚才的命令。', 'The payment page has expired. Run the same command again.'],
+  refundedCheckout: ['上一笔付款已退款，已清除原付款记录。如需重新购买，请再次运行刚才的命令。', 'The previous payment was refunded and its pending record has been cleared. Run the same command again if you want to purchase again.'],
+  externalInstall: ['{name} 请直接运行：{install}', 'Install {name} directly with: {install}'],
   invalidCheckout: ['付款信息不完整，请重试。', 'Payment details are incomplete. Please retry.'],
   invalidCheckoutStatus: ['付款状态无法读取，请重试。', 'Could not read the payment status. Please retry.'],
   missingAppdata: ['未设置 APPDATA，无法定位配置文件。', 'APPDATA is not set; cannot locate the configuration file.'],
@@ -204,7 +211,7 @@ export function t(key, values = {}) {
   return pair[language().lang === 'zh' ? 0 : 1].replace(/\{(\w+)\}/g, (_, name) => String(({ command: COMMAND, ...values })[name]));
 }
 export const helpLines = () => Object.keys(dictionary).filter((key) => key.startsWith('help')).map((key) => t(key));
-export const skillLabel = (name) => name === 'oil-ui' ? t('openSourceName') : name === 'oil-ui-pro' ? 'Oil UI Pro' : name;
+export const skillLabel = (name) => name === 'oil-ui' ? t('openSourceName') : name === 'oil-ui-pro' ? 'Oil UI Pro' : name === 'oil-video' ? 'Oil Video' : name === 'oil-video-pro' ? 'Oil Video Pro' : name;
 export const planLabel = (plan) => ({ monthly: t('monthly'), month: t('monthly'), yearly: t('yearly'), year: t('yearly'), lifetime: t('lifetimePlan') })[plan] || plan;
 export function priceLabel(price) {
   const amount = price?.amount ?? price?.unit_amount;

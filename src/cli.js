@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readFile, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { Output, CliError, ask, canPrompt, confirm } from './io.js';
-import { readAuth, logout as deleteConfig } from './config.js';
+import { readAuth, logout as deleteConfig, isVideoApi, tokenEnvFor } from './config.js';
 import { Client, catalogNames, findSkill } from './client.js';
 import { openBrowser } from './browser.js';
 import { isSkillName, scan, skillRoots, linkedRoots, inspectSkill, isDevelopmentDirectory, installationRoots, uniqueDirectories, canonicalDirectory, resolveDirectory, targetRoot, sameAgentRoots, freeReplacements, compare, updates, conflicts, duplicateCopies } from './skills.js';
@@ -13,7 +13,7 @@ import { requirePurchase } from './purchase.js';
 import { directoryKey, sameDirectory } from './platform.js';
 
 export function parseArgs(argv) {
-  const options = { command: null, json: false, yes: false, to: [], token: null, plan: null, path: null, skill: null, lang: null };
+  const options = { command: null, json: false, yes: false, to: [], token: null, plan: null, path: null, skill: null, lang: null, site: null };
   const positions = [];
   let version = false, helpFlag = false;
   for (let i = 0; i < argv.length; i++) {
@@ -22,7 +22,7 @@ export function parseArgs(argv) {
     else if (arg === '--yes') options.yes = true;
     else if (arg === '--version') version = true;
     else if (['--help', '-h'].includes(arg)) helpFlag = true;
-    else if (/^--(to|token|plan|path|lang)(=|$)/.test(arg)) {
+    else if (/^--(to|token|plan|path|lang|site)(=|$)/.test(arg)) {
       const flag = arg.split('=')[0], field = flag.slice(2);
       const value = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : argv[++i];
       if (!value || value.startsWith('-')) throw new CliError(t('missingArgument', { flag }), 2, 'missing_argument');
@@ -36,9 +36,10 @@ export function parseArgs(argv) {
   }
   options.command = positions.shift() || 'status';
   if (version) {
-    if (positions.length || options.command !== 'status' || options.to.length || options.token || options.plan || options.path || helpFlag || argv.includes('status')) throw new CliError(t('versionUsage'), 2, 'usage');
+    if (positions.length || options.command !== 'status' || options.to.length || options.token || options.plan || options.path || options.site || helpFlag || argv.includes('status')) throw new CliError(t('versionUsage'), 2, 'usage');
     options.command = 'version';
   } else if (helpFlag) { options.command = 'help'; positions.length = 0; }
+  if (options.site !== null && !['ui', 'video'].includes(options.site)) throw new CliError(t('unknownSite', { site: options.site }), 2, 'usage');
   if (!['status', 'list', 'install', 'update', 'login', 'logout', 'subscribe', 'manage', 'help', 'version'].includes(options.command)) throw new CliError(t('unknownCommand'), 2, 'usage');
   if (['install', 'update', 'subscribe'].includes(options.command)) {
     options.skill = positions.shift() || null;
@@ -114,8 +115,9 @@ function priceLabel(prices) {
 async function list(ctx) {
   const skills = ctx.catalog.flatMap((product) => ['free', 'paid'].filter((type) => product[type]).map((type) => ({
     skill: product[type].skill, name: product.name, summary: product.summary || '', type, prices: type === 'paid' ? product.prices : {}, page: ctx.client.subscriptionUrl(product[type].skill, product),
+    ...(type === 'free' && product.free?.install ? { install_command: product.free.install } : {}),
   })));
-  ctx.output.write({ skills }, skills.length ? skills.map((s) => t('catalogLine', { name: skillLabel(s.skill), type: s.type === 'free' ? t('free') : t('paid', { price: priceLabel(s.prices) }), summary: s.summary ? t('summary', { summary: s.summary }) : '' })) : [t('emptyCatalog')]);
+  ctx.output.write({ skills }, skills.length ? skills.map((s) => t('catalogLine', { name: skillLabel(s.skill), type: s.type === 'free' ? t('free') : t('paid', { price: priceLabel(s.prices) }), summary: s.summary ? t('summary', { summary: s.summary }) : '' }) + (s.install_command ? ` (${s.install_command})` : '')) : [t('emptyCatalog')]);
   return 0;
 }
 
@@ -243,6 +245,9 @@ async function planSkillInstall(ctx, name, roots, allFound, { skipOccupied = fal
 
 async function install(ctx, name = ctx.options.skill) {
   const { product, paid, included } = findSkill(ctx.catalog, name);
+  if (!paid && product.free?.install) {
+    throw new CliError(t('externalInstall', { name: skillLabel(name), install: product.free.install }), 2, 'external_install', { install_command: product.free.install });
+  }
   let roots = ctx.options.to.length ? [...new Set(ctx.options.to.map((value) => targetRoot(value)))] : await installationRoots();
   if (!roots.length) {
     const defaultAgent = process.env.CODEX_HOME ? 'codex' : 'agents';
@@ -425,6 +430,7 @@ async function subscribe(ctx) {
 async function logout(ctx) {
   const warnings = [];
   let revoked = false, token;
+  const envInfo = tokenEnvFor(ctx.client.base);
   try {
     token = (await readAuth(ctx.client.base))?.token;
     ctx.output.remember(token);
@@ -433,8 +439,8 @@ async function logout(ctx) {
     // 失效令牌已经无法使用；网络和其他错误仍要清除本机配置。
     if (error instanceof CliError && error.details.http_status === 401) revoked = true;
     else warnings.push(t('revokeWarning', { message: error.message, url: ctx.client.url('/account/') }));
-  } finally { await deleteConfig(); }
-  if (process.env.OIL_TOKEN) warnings.push(t('tokenEnvWarning'));
+  } finally { await deleteConfig(ctx.client.base); }
+  if (envInfo.token) warnings.push(t(envInfo.envName === 'OIL_VIDEO_TOKEN' ? 'tokenEnvWarningVideo' : 'tokenEnvWarning'));
   ctx.output.write({ logged_out: true, revoked, warnings }, [revoked ? t('revoked') : t('configRemoved'), ...warnings]);
   return 0;
 }
@@ -460,12 +466,18 @@ async function runCommand(argv, runtime) {
     const ctx = { options, output, token: null, interactive: runtime.interactive ?? canPrompt(options.json),
       terminal: runtime.terminal ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
       nextCommand: command(...argv), signal: controller.signal,
-      client: new Client(controller.signal), sleep: runtime.sleep || delay, now: runtime.now || Date.now,
+      client: new Client(controller.signal, options.skill, options.site), sleep: runtime.sleep || delay, now: runtime.now || Date.now,
       openBrowser: runtime.openBrowser || ((url, timeoutMs) => openBrowser(url, undefined, undefined, timeoutMs)), confirm: runtime.confirm || confirm, ask: runtime.ask || ask };
     if (options.command === 'logout') return await logout(ctx);
     if (options.command === 'login') return await login(ctx, options.token);
     // 账号配置只在 status 或确实需要登录时读取。
     if (options.command === 'manage') {
+      if (isVideoApi(ctx.client.base)) {
+        const url = ctx.client.url('/account');
+        const opened = await ctx.openBrowser(url);
+        output.write({ url, opened }, [opened ? t('portalOpened', { url }) : t('browserManual', { url })]);
+        return 0;
+      }
       await requireLogin(ctx);
       const portal = await ctx.client.request('/api/account/portal', { method: 'POST', token: ctx.token });
       const opened = await ctx.openBrowser(portal?.url);

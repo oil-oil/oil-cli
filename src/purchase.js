@@ -36,17 +36,24 @@ export async function requirePurchase(ctx, requestedName, { plan, force = false 
     catch (error) { if (!state?.entitled) throw error; }
     if (state?.entitled || entitlement(account, name)) {
       unlocked.add(name);
-      if (checkout) await clearPendingCheckout(checkout.id);
+      if (checkout) await clearPendingCheckout(checkout.id, ctx.client.base);
       return;
     }
   }
   if (state?.entitled) {
     unlocked.add(name);
-    await clearPendingCheckout(checkout.id);
+    await clearPendingCheckout(checkout.id, ctx.client.base);
     return;
   }
+  // 仅当服务端显式返回 order_status='refunded' 时判定为已退款，不改变 Oil UI 的待确认逻辑。
+  if (checkout && state?.order_status === 'refunded' && !state.entitled) {
+    await clearPendingCheckout(checkout.id, ctx.client.base);
+    throw new CliError(t('refundedCheckout'), 3, 'payment_refunded', {
+      skill: name, id: checkout.id, next_command: ctx.nextCommand, ...purchaseDetails(product, name, checkout.plan || selectedPlan, checkout),
+    });
+  }
   if (checkout && state && !state.paid && (state.status === 'expired' || (state.status === 'open' && checkout.plan !== selectedPlan))) {
-    await clearPendingCheckout(checkout.id);
+    await clearPendingCheckout(checkout.id, ctx.client.base);
     checkout = null;
   }
   if (checkout) details = purchaseDetails(product, name, checkout.plan, checkout);
@@ -66,7 +73,7 @@ export async function requirePurchase(ctx, requestedName, { plan, force = false 
   const deadline = ctx.now() + waitMs;
   const complete = async (subscription, extra = {}) => {
     unlocked.add(name);
-    if (checkout) await clearPendingCheckout(checkout.id);
+    if (checkout) await clearPendingCheckout(checkout.id, ctx.client.base);
     ctx.output.write({ event: 'subscribed', skill: name, ...(subscription ? { subscription } : {}), ...extra }, [t('purchased', { name: skillLabel(name) })]);
   };
   const previousId = checkout?.id;
@@ -117,8 +124,12 @@ export async function requirePurchase(ctx, requestedName, { plan, force = false 
     catch (error) { if (!retryable(error) && !state?.entitled) throw error; }
     const subscription = entitlement(account, name);
     if (ctx.now() < deadline && (state?.entitled || subscription)) { await complete(subscription); return; }
+    if (state?.order_status === 'refunded' && !state.entitled) {
+      await clearPendingCheckout(checkout.id, ctx.client.base);
+      throw new CliError(t('refundedCheckout'), 3, 'payment_refunded', { skill: name, id: checkout.id, next_command: ctx.nextCommand, ...details });
+    }
     if (state?.status === 'expired' && !state.paid) {
-      await clearPendingCheckout(checkout.id);
+      await clearPendingCheckout(checkout.id, ctx.client.base);
       throw new CliError(t('expiredCheckout'), 3, 'payment_pending', { skill: name, id: checkout.id, url: checkout.url, purchase_url: checkout.url, next_command: ctx.nextCommand, ...details });
     }
   }

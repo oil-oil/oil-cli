@@ -1,7 +1,7 @@
 import { t } from './i18n.js';
 import { hostname, platform } from 'node:os';
 import { CliError } from './io.js';
-import { readAuth, saveAuth, readPendingDevice, savePendingDevice, clearPendingDevice, isPendingDevice } from './config.js';
+import { readAuth, saveAuth, readPendingDevice, savePendingDevice, clearPendingDevice, isPendingDevice, tokenEnvFor } from './config.js';
 
 export const isCI = () => {
   const value = process.env.CI?.trim().toLowerCase();
@@ -18,7 +18,7 @@ async function deviceLogin(ctx) {
   let device = await readPendingDevice(ctx.client.base);
   if (device) ctx.output.remember(device.device_code, { hide: true });
   if (device && device.expires_at <= ctx.now()) {
-    await clearPendingDevice();
+    await clearPendingDevice(ctx.client.base);
     device = null;
   }
   let resumed = Boolean(device);
@@ -74,7 +74,7 @@ async function deviceLogin(ctx) {
       }
     } catch (error) {
       if (error instanceof CliError && ['access_denied', 'expired_token'].includes(error.error)) {
-        await clearPendingDevice();
+        await clearPendingDevice(ctx.client.base);
         // 失效的待领取记录自动换新；新代码被拒绝或过期则交给用户重试。
         if (resumed && ctx.now() < waitDeadline) {
           device = null;
@@ -89,16 +89,19 @@ async function deviceLogin(ctx) {
 
 export async function login(ctx, suppliedToken) {
   let token = suppliedToken, email;
+  const envInfo = tokenEnvFor(ctx.client.base);
   if (token) {
     ctx.output.remember(token);
     email = (await ctx.client.me(token)).email;
   } else {
-    if (isCI()) throw new CliError(t('ciLogin'), 3, 'unauthorized', { token_environment: 'OIL_TOKEN' });
+    if (isCI()) throw new CliError(t(envInfo.isVideo ? 'ciLoginVideo' : 'ciLogin'), 3, 'unauthorized', { token_environment: envInfo.envName });
     ({ token, email } = await deviceLogin(ctx));
   }
   ctx.output.remember(token);
   const file = await saveAuth(token, email, ctx.client.base);
-  const warnings = process.env.OIL_TOKEN && process.env.OIL_TOKEN !== token ? [t('tokenPriority')] : [];
+  const warnings = envInfo.token && envInfo.token !== token
+    ? [t(envInfo.envName === 'OIL_VIDEO_TOKEN' ? 'tokenPriorityVideo' : 'tokenPriority')]
+    : [];
   ctx.token = token;
   ctx.output.write({ event: 'login', status: 'complete', token_prefix: token, email, config: file, warnings }, [t('loggedIn', { email }), t('loginSaved'), ...warnings]);
   return 0;
@@ -114,6 +117,6 @@ export async function loadAuth(ctx) {
 export async function requireLogin(ctx) {
   await loadAuth(ctx);
   // 环境变量和 CI 沿用原有令牌规则；本机待领取登录优先完成。
-  if (ctx.token && (process.env.OIL_TOKEN || isCI() || !await readPendingDevice(ctx.client.base))) return;
+  if (ctx.token && (tokenEnvFor(ctx.client.base).token || isCI() || !await readPendingDevice(ctx.client.base))) return;
   await login(ctx);
 }
