@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, writeFile, readFile, rm, lstat, stat, access } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, lstat, stat, access, readdir, rename } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { pack, fixture, TOKEN, INACTIVE, EMAIL } from './fixture.js';
 import { run } from '../src/cli.js';
 import { apiBase } from '../src/client.js';
 import { configPath, saveAuth, readAuth } from '../src/config.js';
+import { replaceAll } from '../src/install.js';
 
 async function buildSingleDirVideoPro(dir, version, marker = `v${version}`) {
   const src = path.join(dir, `src-${version}`);
@@ -134,7 +136,7 @@ test('apiBase routes oil-video / oil-video-pro to video.oiloil.org and supports 
   assert.equal(apiBase({}, 'oil-ui-pro'), 'https://ui.oiloil.org');
   assert.equal(apiBase({}, null, 'video'), 'https://video.oiloil.org');
   assert.equal(apiBase({}, null, 'ui'), 'https://ui.oiloil.org');
-  assert.equal(apiBase({ OIL_API: 'http://127.0.0.1:3135' }, 'oil-video-pro'), 'http://127.0.0.1:3135');
+  assert.equal(apiBase({ OIL_API: 'http://127.0.0.1:3135' }, 'oil-video-pro'), 'https://video.oiloil.org');
   assert.equal(
     apiBase({ OIL_API: 'http://127.0.0.1:3135', OIL_VIDEO_API: 'http://127.0.0.1:3136' }, 'oil-video-pro'),
     'http://127.0.0.1:3136',
@@ -318,4 +320,167 @@ test('Oil UI fulfillmentPending parity (exact reviewer repro) + Video explicit o
   const freeJson = JSON.parse(freeRes.stdout.trim());
   assert.equal(freeJson.error, 'external_install');
   assert.equal(freeJson.install_command, 'npx skills add oil-oil/oil-video');
+});
+
+// 以下对应第三轮复查：免费版升级、改过的文件、强制中断、免费版扫描。
+async function installedVideo(t, { targets = ['agents'] } = {}) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'oil-video-keep-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const releases = { '9.0.0': await buildSingleDirVideoPro(dir, '9.0.0', 'BUILD_900'), '9.0.1': await buildSingleDirVideoPro(dir, '9.0.1', 'BUILD_901') };
+  const video = await createVideoMock(t, releases);
+  const env = { HOME: dir, USERPROFILE: dir, XDG_CONFIG_HOME: path.join(dir, 'cfg'), OIL_VIDEO_API: video.base, OIL_VIDEO_TOKEN: TOKEN };
+  const oil = async (...argv) => {
+    const result = await runIsolated([...argv, '--json'], env);
+    return { ...result, data: JSON.parse(result.stdout.trim().split('\n').at(-1)) };
+  };
+  const install = () => oil('install', 'oil-video-pro', ...targets.flatMap((target) => ['--to', target]), '--yes');
+  const skills = path.join(dir, '.agents', 'skills');
+  const backups = async () => {
+    const root = path.join(dir, '.oil-video', 'backups');
+    return (await readdir(root).catch(() => [])).map((name) => path.join(root, name));
+  };
+  return { dir, video, env, oil, install, skills, pro: path.join(skills, 'oil-video-pro'), backups };
+}
+
+test('Video: update and reinstall back up edited and added files, and stay quiet when nothing was changed', async (t) => {
+  const x = await installedVideo(t);
+  assert.equal((await x.install()).code, 0);
+  await writeFile(path.join(x.pro, '.DS_Store'), 'finder');
+  const clean = await x.install();
+  assert.equal(clean.code, 0);
+  assert.deepEqual(clean.data.warnings, []);
+  assert.deepEqual(await x.backups(), []);
+
+  const style = path.join('styles', 'freeform-canvas', 'VIDEO_STYLE.md');
+  await writeFile(path.join(x.pro, style), 'my edit');
+  await writeFile(path.join(x.pro, 'notes.txt'), 'mine');
+  x.video.state.latest = '9.0.1';
+  const updated = await x.oil('update', 'oil-video-pro', '--path', x.pro, '--yes');
+  assert.equal(updated.code, 0, updated.stdout);
+  const [backup, ...more] = await x.backups();
+  assert.equal(more.length, 0);
+  assert.equal(await readFile(path.join(backup, style), 'utf8'), 'my edit');
+  assert.equal(await readFile(path.join(backup, 'notes.txt'), 'utf8'), 'mine');
+  assert.match(await readFile(path.join(backup, 'kit', 'oil.mjs'), 'utf8'), /BUILD_900/);
+  assert.ok(updated.data.warnings.some((line) => line.includes(backup) && line.includes('notes.txt')), updated.stdout);
+  assert.match(await readFile(path.join(x.pro, style), 'utf8'), /BUILD_901/);
+
+  // 同版本重装也会覆盖改动。
+  await writeFile(path.join(x.pro, 'kit', 'oil.mjs'), 'second edit');
+  assert.equal((await x.install()).code, 0);
+  const contents = await Promise.all((await x.backups()).map((item) => readFile(path.join(item, 'kit', 'oil.mjs'), 'utf8')));
+  assert.equal(contents.length, 2);
+  assert.ok(contents.includes('second edit'));
+});
+
+test('Video: an install without a manifest is backed up in full, and a failed backup replaces nothing', async (t) => {
+  const x = await installedVideo(t);
+  assert.equal((await x.install()).code, 0);
+  await rm(path.join(x.pro, '.oil-manifest.json'));
+  await writeFile(path.join(x.pro, 'notes.txt'), 'mine');
+  x.video.state.latest = '9.0.1';
+  await writeFile(path.join(x.dir, '.oil-video'), 'not a directory');
+  const failed = await x.oil('update', 'oil-video-pro', '--yes');
+  assert.equal(failed.code, 1);
+  assert.equal(failed.data.error, 'backup_failed');
+  assert.equal(await readFile(path.join(x.pro, 'notes.txt'), 'utf8'), 'mine');
+  assert.match(await readFile(path.join(x.pro, 'SKILL.md'), 'utf8'), /BUILD_900/);
+  assert.ok(!(await readdir(x.skills)).some((name) => name.startsWith('.oil-stage-')));
+
+  await rm(path.join(x.dir, '.oil-video'));
+  assert.equal((await x.oil('update', 'oil-video-pro', '--yes')).code, 0);
+  assert.equal(await readFile(path.join((await x.backups())[0], 'notes.txt'), 'utf8'), 'mine');
+});
+
+test('Video: interactive update names the changed files before asking, and an edit made while asking is still backed up', async (t) => {
+  const x = await installedVideo(t, { targets: ['claude', 'agents'] });
+  assert.equal((await runIsolated(['install', 'oil-video-pro', '--to', 'claude', '--yes', '--json'], x.env)).code, 0);
+  assert.equal((await runIsolated(['install', 'oil-video-pro', '--to', 'agents', '--yes', '--json'], x.env)).code, 0);
+  await writeFile(path.join(x.dir, '.claude', 'skills', 'oil-video-pro', 'first.txt'), 'first');
+  let asked = 0;
+  const result = await runIsolated(['install', 'oil-video-pro', '--to', 'claude', '--to', 'agents'], x.env, {
+    interactive: true,
+    confirm: async () => { asked++; await writeFile(path.join(x.pro, 'second.txt'), 'second'); return true; },
+  });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.equal(asked, 1);
+  assert.ok(result.stdout.indexOf('first.txt') < result.stdout.lastIndexOf('first.txt'), 'mentioned before and after');
+  assert.ok((await lstat(x.pro)).isSymbolicLink());
+  const files = await Promise.all((await x.backups()).map((item) => readdir(item)));
+  assert.ok(files.flat().includes('first.txt') && files.flat().includes('second.txt'));
+});
+
+test('Video: installing Pro keeps the free edition; status and update recognise it without asking the store', async (t) => {
+  const x = await installedVideo(t);
+  const free = path.join(x.skills, 'oil-video');
+  await mkdir(path.join(free, 'styles'), { recursive: true });
+  await writeFile(path.join(free, 'SKILL.md'), '---\nname: oil-video\ndescription: free\nmetadata:\n  version: "9.0.0"\n---\n');
+  await writeFile(path.join(free, 'styles', 'notes.txt'), 'mine');
+
+  const status = await x.oil('status', '--site', 'video');
+  assert.equal(status.code, 0, status.stdout);
+  assert.equal(status.data.installations[0].external_install, 'npx skills add oil-oil/oil-video');
+  assert.equal(status.data.installations[0].update_available, false);
+  const update = await x.oil('update', '--site', 'video', '--yes');
+  assert.equal(update.code, 0, update.stdout);
+  assert.equal(update.data.skipped[0].reason, 'external_install');
+  assert.equal((await x.oil('update', 'oil-video', '--yes')).data.error, 'external_install');
+
+  const installed = await x.install();
+  assert.equal(installed.code, 0, installed.stdout);
+  assert.deepEqual(installed.data.removed, []);
+  assert.ok(installed.data.warnings.some((line) => line.includes('npx skills remove oil-video')));
+  assert.equal(await readFile(path.join(free, 'styles', 'notes.txt'), 'utf8'), 'mine');
+  const both = await runIsolated(['status', '--site', 'video'], x.env);
+  assert.equal(both.code, 0, both.stdout + both.stderr);
+});
+
+test('Video: a process killed between the two renames is detected by status and restored by update, install and --path', async (t) => {
+  const x = await installedVideo(t);
+  assert.equal((await x.install()).code, 0);
+  await writeFile(path.join(x.pro, 'notes.txt'), 'mine');
+  const source = path.join(x.dir, 'src-9.0.1', 'oil-video-pro');
+  // 真实的子进程在旧目录移走后被 SIGKILL，不会执行任何清理。
+  const crash = async () => {
+    const script = `
+      import { rename } from 'node:fs/promises';
+      import { replaceAll } from ${JSON.stringify(new URL('../src/install.js', import.meta.url).href)};
+      await replaceAll([{ name: 'oil-video-pro', path: ${JSON.stringify(x.pro)}, previousName: 'oil-video-pro', source: ${JSON.stringify(source)} }], {
+        names: ['oil-video-pro'],
+        renameFile: async (from, to) => { await rename(from, to); process.kill(process.pid, 'SIGKILL'); await new Promise(() => {}); },
+      });`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'inherit' });
+    await new Promise((resolve) => child.on('exit', resolve));
+    await assert.rejects(lstat(x.pro), { code: 'ENOENT' });
+  };
+  await crash();
+  const status = await x.oil('status', '--site', 'video');
+  assert.equal(status.code, 0);
+  assert.ok(status.data.warnings.some((line) => line.includes(x.pro)), status.stdout);
+  await assert.rejects(lstat(x.pro), { code: 'ENOENT' }, 'status must not write');
+
+  x.video.state.latest = '9.0.1';
+  for (const again of [() => x.oil('update', 'oil-video-pro', '--yes'), x.install, () => x.oil('update', '--path', x.pro, 'oil-video-pro', '--yes')]) {
+    if (await lstat(x.pro).catch(() => null)) { await writeFile(path.join(x.pro, 'notes.txt'), 'mine'); await crash(); }
+    const result = await again();
+    assert.equal(result.code, 0, result.stdout);
+    assert.ok(result.data.warnings.some((line) => line.includes(x.pro)), result.stdout);
+    assert.match(await readFile(path.join(x.pro, 'SKILL.md'), 'utf8'), /BUILD_901/);
+    assert.ok(!(await readdir(x.skills)).some((name) => name.startsWith('.oil-stage-')));
+  }
+  const kept = await Promise.all((await x.backups()).map((item) => readFile(path.join(item, 'notes.txt'), 'utf8')));
+  assert.ok(kept.length >= 1 && kept.every((text) => text === 'mine'));
+});
+
+test('Video: a full disk is reported as a full disk; without preserve the message is unchanged', async (t) => {
+  const x = await installedVideo(t);
+  assert.equal((await x.install()).code, 0);
+  const source = path.join(x.dir, 'src-9.0.1', 'oil-video-pro');
+  let calls = 0;
+  const renameFile = async (from, to) => { if (++calls === 2) throw Object.assign(new Error('full'), { code: 'ENOSPC' }); await rename(from, to); };
+  const action = { name: 'oil-video-pro', path: x.pro, previousName: 'oil-video-pro', source };
+  await assert.rejects(replaceAll([action], { names: ['oil-video-pro'], preserve: true, renameFile }), { error: 'replace', details: { cause_code: 'ENOSPC' } });
+  calls = 0;
+  await assert.rejects(replaceAll([action], { names: ['oil-video-pro'], renameFile }), { error: 'replace', details: {} });
+  assert.match(await readFile(path.join(x.pro, 'SKILL.md'), 'utf8'), /BUILD_900/);
 });

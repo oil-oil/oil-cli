@@ -8,6 +8,7 @@ import { Client, catalogNames, findSkill } from './client.js';
 import { openBrowser } from './browser.js';
 import { isSkillName, scan, skillRoots, linkedRoots, inspectSkill, isDevelopmentDirectory, installationRoots, uniqueDirectories, canonicalDirectory, resolveDirectory, targetRoot, sameAgentRoots, freeReplacements, compare, updates, conflicts, duplicateCopies } from './skills.js';
 import { prepare, replaceAll } from './install.js';
+import { localChanges, backupRoot, findInterrupted, restoreInterrupted } from './preserve.js';
 import { login, loadAuth, requireLogin } from './auth.js';
 import { requirePurchase } from './purchase.js';
 import { directoryKey, sameDirectory } from './platform.js';
@@ -52,6 +53,7 @@ export function parseArgs(argv) {
 
 function installationLines(installed) {
   return installed.flatMap((item) => {
+    if (item.external_install) return [t('versionExternal', { name: skillLabel(item.name), version: item.current || t('unknownVersion'), install: item.external_install }), t('location', { path: item.path })];
     const key = item.development ? 'versionSkipped' : item.current === item.latest ? 'versionCurrent' : item.current && compare(item.current, item.latest) > 0 ? 'versionNewer' : 'versionUpdate';
     return [t(key, { name: skillLabel(item.name), version: item.current || t('unknownVersion'), latest: item.latest }),
       t('location', { path: item.path }), ...item.updates.flatMap((entry) => [t('releaseNotes', { version: entry.version }), entry.notes || t('noReleaseNotes')])];
@@ -68,7 +70,7 @@ const subscriptionLines = (subscriptions) => subscriptions.length ? subscription
     name: s.name || skillLabel(s.skill), status: subscriptionLabel(s.status), plan: planLabel(s.plan),
   }) + (s.renews != null ? t('renews', { date: localDate(s.renews) }) : '') + (s.ends != null ? t('ends', { date: localDate(s.ends) }) : '')) : [t('noPurchases')];
 const skippedInstallation = (item) => ({ name: item.name, path: item.path, reason: 'development_directory' });
-const skippedLines = (skipped) => skipped.map((item) => t(({ symbolic_link: 'skippedSymbolicLink', unrecognized_skill: 'skippedUnrecognizedSkill' })[item.reason] || 'skipped', { name: skillLabel(item.name), path: item.path }));
+const skippedLines = (skipped) => skipped.map((item) => t(({ symbolic_link: 'skippedSymbolicLink', unrecognized_skill: 'skippedUnrecognizedSkill', external_install: 'skippedExternal' })[item.reason] || 'skipped', { name: skillLabel(item.name), path: item.path }));
 const removedActions = (actions) => actions.filter((action) => action.remove || action.replacesFree);
 const removedLines = (actions) => removedActions(actions).map((action) => t('removedFree', { name: skillLabel(action.previousName), path: action.path }));
 const linkedLines = (links) => links.map((item) => t('linked', { name: skillLabel(item.name), path: item.path, target: item.target }));
@@ -80,15 +82,39 @@ async function lstatOrNull(file) {
 // 安装本身是链接时，更新它指向的真实目录，不把链接换成一份独立副本。
 const realInstallation = async (item) => (await lstatOrNull(item.path))?.isSymbolicLink() ? item.real_path : item.path;
 
+// 免费版 Oil Video 由 npx skills 管理：能看到它，但不查版本、不更新、不移除。
+const externalInstall = (ctx, name) => {
+  const { product, paid } = findSkill(ctx.catalog, name);
+  return (!paid && product.free?.install) || null;
+};
+const keepFreeWarnings = (ctx, installed) => (ctx.video && installed.some((item) => item.name === 'oil-video') && installed.some((item) => item.name === 'oil-video-pro') ? [t('keepFree')] : []);
+
+// 以下两步只用于 Oil Video。Oil UI 的扫描、确认和替换不经过这里。
+async function recover(ctx, roots, folder) {
+  if (!ctx.video) return [];
+  const restored = await restoreInterrupted(await findInterrupted('oil-video-pro', roots, folder));
+  return restored.map((item) => t('interruptedRestored', { path: item.path }));
+}
+async function warnLocalChanges(ctx, actions) {
+  if (!ctx.video || !ctx.interactive) return;
+  for (const action of actions) {
+    const changes = await localChanges(action.path);
+    if (changes) ctx.output.write({ event: 'local_changes', path: action.path, ...changes, backup_root: backupRoot() }, [t(changes.known ? 'changesFound' : 'changesUnknown', { path: action.path, count: changes.files.length, files: changes.files.slice(0, 5).join(', '), backup: backupRoot() })]);
+  }
+}
+
 async function status(ctx) {
   await loadAuth(ctx);
   const found = await scan(ctx.names);
-  const versions = await ctx.client.versions(ctx.catalog, found.map((item) => item.name));
-  const installations = found.map((item) => ({ name: item.name, path: item.path, current: item.version, latest: versions[item.name].latest, development: item.development, real_path: item.real_path,
+  const versions = await ctx.client.versions(ctx.catalog, found.map((item) => item.name).filter((name) => !externalInstall(ctx, name)));
+  const installations = found.map((item) => externalInstall(ctx, item.name) ? { name: item.name, path: item.path, current: item.version, latest: null, development: item.development, real_path: item.real_path, update_available: false, updates: [], external_install: externalInstall(ctx, item.name) } : ({ name: item.name, path: item.path, current: item.version, latest: versions[item.name].latest, development: item.development, real_path: item.real_path,
     update_available: !item.development && (!item.version || compare(item.version, versions[item.name].latest) < 0), updates: updates(item.version, versions[item.name]) }));
   const warnings = await conflicts(found, ctx.catalog);
   warnings.push(...duplicateLines(duplicateCopies(found)));
+  warnings.push(...keepFreeWarnings(ctx, found));
+  if (ctx.video) for (const item of await findInterrupted('oil-video-pro')) warnings.push(t('interruptedFound', { path: item.path, next: command('update', 'oil-video-pro') }));
   for (const item of found) {
+    if (externalInstall(ctx, item.name)) continue;
     const history = versions[item.name].history;
     const oldest = history.filter((entry) => /^\d+\.\d+\.\d+$/.test(entry.version)).sort((a, b) => compare(a.version, b.version))[0];
     if (history.length >= 20 && item.version && oldest && compare(item.version, oldest.version) < 0) warnings.push(t('historyWarning', { path: item.path }));
@@ -135,7 +161,7 @@ async function apply(ctx, actions, versions, { purchaseOnInactive = false } = {}
       }
       prepared.set(name, item);
     }
-    return await replaceAll(actions.map((action) => ({ ...action, source: action.remove || action.link ? undefined : prepared.get(action.name).source })), { signal: ctx.signal, names: ctx.names });
+    return await replaceAll(actions.map((action) => ({ ...action, source: action.remove || action.link ? undefined : prepared.get(action.name).source })), { signal: ctx.signal, names: ctx.names, preserve: ctx.video });
   } finally {
     for (const item of prepared.values()) await item.cleanup().catch(() => {});
   }
@@ -165,7 +191,7 @@ async function addFreeReplacements(ctx, actions, targets = actions) {
   for (const target of targets) {
     const { product, paid, included } = findSkill(ctx.catalog, target.name);
     // 只有主付费 Skill 能替代开源版；配套 Skill 单独安装时不能删掉开源版。
-    if (!paid || included || !product.free) continue;
+    if (!paid || included || !product.free || product.free.install) continue;
     const root = path.dirname(target.path);
     const roots = target.name === 'oil-ui-pro' ? await sameAgentRoots(root) : [root];
     const key = [product.free.skill, ...[...new Set(await Promise.all(roots.map(async (root) => directoryKey(await canonicalDirectory(root)))))].sort()].join('\0');
@@ -260,6 +286,7 @@ async function install(ctx, name = ctx.options.skill) {
     roots = [targetRoot(answer)];
   }
   roots = await uniqueDirectories(roots);
+  const recovered = await recover(ctx, roots);
   const allFound = await scan(ctx.names, roots);
   const mainPlan = await planSkillInstall(ctx, name, roots, allFound);
   const { primaryRoot, linkRoots } = mainPlan;
@@ -282,6 +309,7 @@ async function install(ctx, name = ctx.options.skill) {
     { event: 'targets', paths: roots, primary: primaryRoot, links: linkRoots, ...(plannedCompanions.length ? { included: plannedCompanions } : {}) },
     [t('targets'), primaryRoot, ...linkRoots.map((root) => t('targetLink', { path: root })), ...(plannedCompanions.length ? [t('companionTargets', { names: companionLabel })] : [])],
   );
+  await warnLocalChanges(ctx, actions);
   const confirmMessage = plannedCompanions.length
     ? t('confirmInstallWithCompanions', { name: skillLabel(name), companions: companionLabel })
     : t('confirmInstall', { name: skillLabel(name) });
@@ -296,13 +324,13 @@ async function install(ctx, name = ctx.options.skill) {
   const cleanup = await addFreeReplacements(ctx, actions);
   skipped.push(...cleanup.skipped.filter((item) => !skipped.some((existing) => sameDirectory(existing.path, item.path))));
   versions ||= await ctx.client.versions(ctx.catalog, [name]);
-  const warnings = await apply(ctx, actions, versions, { purchaseOnInactive: true });
+  const warnings = [...recovered, ...await apply(ctx, actions, versions, { purchaseOnInactive: true })];
   const companions = await applyCompanions(ctx, companionPlans, versions);
   links.push(...companions.links);
   warnings.push(...companions.warnings);
   const done = [...actions, ...companions.applied];
   const installed = await scan(ctx.names, [...roots, ...cleanup.roots]);
-  warnings.push(...await conflicts(installed, ctx.catalog));
+  warnings.push(...await conflicts(installed, ctx.catalog), ...keepFreeWarnings(ctx, installed));
   const installations = done.filter((action) => !action.remove && !action.link).map((action) => ({ name: action.name, path: action.path,
     previous: action.previousName === action.name ? action.previousVersion : null, version: versions[action.name].latest }));
   links.push(...done.filter((action) => action.link).map((action) => ({ name: action.name, path: action.path, target: action.link, existing: false, replaced_copy: action.previousName === action.name })));
@@ -323,7 +351,14 @@ async function install(ctx, name = ctx.options.skill) {
 }
 
 async function update(ctx) {
-  if (ctx.options.skill) findSkill(ctx.catalog, ctx.options.skill);
+  if (ctx.options.skill) {
+    findSkill(ctx.catalog, ctx.options.skill);
+    const install = externalInstall(ctx, ctx.options.skill);
+    if (install) throw new CliError(t('externalInstall', { name: skillLabel(ctx.options.skill), install }), 2, 'external_install', { install_command: install });
+  }
+  const recovered = ctx.options.path
+    ? await recover(ctx, [path.dirname(resolveDirectory(ctx.options.path))], path.basename(resolveDirectory(ctx.options.path)))
+    : await recover(ctx);
   let all;
   if (ctx.options.path) {
     const directory = resolveDirectory(ctx.options.path);
@@ -334,14 +369,15 @@ async function update(ctx) {
   } else all = await scan(ctx.names);
   const found = all.filter((item) => !ctx.options.skill || item.name === ctx.options.skill);
   const skipped = found.filter((item) => item.development).map(skippedInstallation);
+  for (const item of found) if (!item.development && externalInstall(ctx, item.name)) skipped.push({ name: item.name, path: item.path, reason: 'external_install' });
   const seen = new Set();
   const eligible = found.filter((item) => {
-    if (item.development || seen.has(directoryKey(item.real_path))) return false;
+    if (item.development || externalInstall(ctx, item.name) || seen.has(directoryKey(item.real_path))) return false;
     seen.add(directoryKey(item.real_path)); return true;
   });
   const counts = { found_count: found.length, eligible_count: eligible.length, updated_count: 0 };
   if (!eligible.length) {
-    const warnings = await conflicts(all, ctx.catalog);
+    const warnings = [...recovered, ...await conflicts(all, ctx.catalog)];
     ctx.output.write({ installations: [], removed: [], skipped, warnings, ...counts, status: found.length ? 'skipped' : 'no_installations' }, [...(found.length ? [] : [t('noInstallations')]), ...skippedLines(skipped), ...warnings]); return 0;
   }
   const versions = await ctx.client.versions(ctx.catalog, eligible.map((item) => item.name));
@@ -372,7 +408,7 @@ async function update(ctx) {
   const cleanup = await addFreeReplacements(ctx, actions, eligible.filter((item) => item.name === 'oil-ui-pro'));
   skipped.push(...cleanup.skipped.filter((item) => !skipped.some((existing) => sameDirectory(existing.path, item.path))));
   const replacements = actions.filter((action) => !action.remove && !action.link);
-  const warnings = [];
+  const warnings = [...recovered];
   if (replacements.some((item) => findSkill(ctx.catalog, item.name).paid)) await requireLogin(ctx);
   else if (companionPlans.some((plan) => plan.actions.length)) {
     // 只为补装配套 Skill 不弹登录；没有登录就提示后跳过。
@@ -383,6 +419,7 @@ async function update(ctx) {
     }
   }
   const pendingCount = replacements.length + companionPlans.reduce((count, plan) => count + plan.actions.filter((action) => !action.link).length, 0);
+  await warnLocalChanges(ctx, replacements);
   if (pendingCount && !await ctx.confirm(t('confirmUpdate', { count: pendingCount }), ctx.options.yes, ctx.interactive, ctx.signal, true)) {
     ctx.output.write({ cancelled: true, removed: [], skipped, ...counts, status: 'cancelled' }, [t('updateCanceled'), ...skippedLines(skipped)]); return 0;
   }
@@ -392,7 +429,7 @@ async function update(ctx) {
   const links = [...companions.links];
   const done = [...actions, ...companions.applied];
   const after = await scan(ctx.names, [...all.map((item) => item.root), ...cleanup.roots]);
-  warnings.push(...await conflicts(after, ctx.catalog));
+  warnings.push(...await conflicts(after, ctx.catalog), ...keepFreeWarnings(ctx, after));
   if (!ctx.options.path) warnings.push(...duplicateLines(duplicateCopies(after.filter((item) => !ctx.options.skill || item.name === ctx.options.skill))));
   const installationActions = done.filter((action) => !action.remove && !action.link);
   const installations = installationActions.map((item) => ({ name: item.name, path: item.path, previous: item.previousVersion, version: versions[item.name].latest }));
@@ -468,11 +505,12 @@ async function runCommand(argv, runtime) {
       nextCommand: command(...argv), signal: controller.signal,
       client: new Client(controller.signal, options.skill, options.site), sleep: runtime.sleep || delay, now: runtime.now || Date.now,
       openBrowser: runtime.openBrowser || ((url, timeoutMs) => openBrowser(url, undefined, undefined, timeoutMs)), confirm: runtime.confirm || confirm, ask: runtime.ask || ask };
+    ctx.video = isVideoApi(ctx.client.base);
     if (options.command === 'logout') return await logout(ctx);
     if (options.command === 'login') return await login(ctx, options.token);
     // 账号配置只在 status 或确实需要登录时读取。
     if (options.command === 'manage') {
-      if (isVideoApi(ctx.client.base)) {
+      if (ctx.video) {
         const url = ctx.client.url('/account');
         const opened = await ctx.openBrowser(url);
         output.write({ url, opened }, [opened ? t('portalOpened', { url }) : t('browserManual', { url })]);

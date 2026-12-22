@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 import { CliError } from './io.js';
 import { inspectSkill, isDevelopmentDirectory, isLinkedInstallation, logicalDirectory } from './skills.js';
 import { tarInvocation, directoryKey } from './platform.js';
+import { writeManifest, backupChanged } from './preserve.js';
 
 const exec = promisify(execFile);
 const archiveError = () => new CliError(t('invalidArchive'), 1, 'invalid_archive');
@@ -251,9 +252,10 @@ async function exists(file) {
 
 // 在目标文件系统上暂存新目录和备份，跨多个目标一起提交或回滚。
 // action.link 表示在 path 放一个指向主安装的目录链接（Windows 用 junction），而不是复制一份。
+// preserve 仅用于 Oil Video：记录装进去的文件，替换前把用户改过的旧目录整份备份到安装目录之外。
 // renameFile、linkDirectory 可供测试注入真实的中途失败；CLI 使用系统调用。
 const systemLink = (target, directory) => symlink(target, directory, process.platform === 'win32' ? 'junction' : 'dir');
-export async function replaceAll(actions, { renameFile = rename, linkDirectory = systemLink, signal, names = [] } = {}) {
+export async function replaceAll(actions, { renameFile = rename, linkDirectory = systemLink, signal, names = [], preserve = false } = {}) {
   // 在暂存前检查整批目标；在每次 rename 前再检查，防止下载期间变成开发目录。
   const protect = async (action) => {
     const directory = action.path;
@@ -282,7 +284,10 @@ export async function replaceAll(actions, { renameFile = rename, linkDirectory =
       const transaction = { ...action, stage, backup: path.join(stage, 'old'), incoming: path.join(stage, 'new'), movedOld: false, movedNew: false };
       transactions.push(transaction);
       if (action.source) await cp(action.source, transaction.incoming, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true });
+      if (preserve && action.source) await writeManifest(transaction.incoming);
     }
+    // 全部备份好才动第一个目录；备份失败时原安装保持不变。
+    if (preserve) for (const transaction of transactions) warnings.push(...await backupChanged(transaction));
     for (const transaction of transactions) {
       if (signal?.aborted) throw new CliError(t('canceled'), 1, 'cancelled');
       await protect(transaction);
@@ -323,6 +328,7 @@ export async function replaceAll(actions, { renameFile = rename, linkDirectory =
       throw new CliError(t('rollbackFailed'), 1, 'rollback_failed', { recovery_paths: recovery });
     }
     if (error instanceof CliError) throw error;
+    if (preserve && ['ENOSPC', 'EDQUOT'].includes(error.code)) throw new CliError(t('replaceNoSpace'), 1, 'replace', { cause_code: error.code });
     throw new CliError(t('replaceFailed'), 1, 'replace');
   } finally {
     for (const stage of staging) {

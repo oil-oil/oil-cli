@@ -45,8 +45,8 @@ export async function requirePurchase(ctx, requestedName, { plan, force = false 
     await clearPendingCheckout(checkout.id, ctx.client.base);
     return;
   }
-  // 仅当服务端显式返回 order_status='refunded' 时判定为已退款，不改变 Oil UI 的待确认逻辑。
-  if (checkout && state?.order_status === 'refunded' && !state.entitled) {
+  // 仅 Oil Video：服务端显式返回 order_status='refunded' 时判定为已退款。Oil UI 的待确认逻辑不变。
+  if (ctx.video && checkout && state?.order_status === 'refunded' && !state.entitled) {
     await clearPendingCheckout(checkout.id, ctx.client.base);
     throw new CliError(t('refundedCheckout'), 3, 'payment_refunded', {
       skill: name, id: checkout.id, next_command: ctx.nextCommand, ...purchaseDetails(product, name, checkout.plan || selectedPlan, checkout),
@@ -124,7 +124,7 @@ export async function requirePurchase(ctx, requestedName, { plan, force = false 
     catch (error) { if (!retryable(error) && !state?.entitled) throw error; }
     const subscription = entitlement(account, name);
     if (ctx.now() < deadline && (state?.entitled || subscription)) { await complete(subscription); return; }
-    if (state?.order_status === 'refunded' && !state.entitled) {
+    if (ctx.video && state?.order_status === 'refunded' && !state.entitled) {
       await clearPendingCheckout(checkout.id, ctx.client.base);
       throw new CliError(t('refundedCheckout'), 3, 'payment_refunded', { skill: name, id: checkout.id, next_command: ctx.nextCommand, ...details });
     }

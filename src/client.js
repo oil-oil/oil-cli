@@ -4,7 +4,7 @@ import { isSkillName, isVersion } from './skills.js';
 
 const invalid = (message) => new CliError(message, 1, 'invalid_response');
 
-const safeInstall = (value) => (typeof value === 'string' && value.trim() && !/[\0\r\n]/.test(value) ? value.trim() : null);
+// 由 npx skills 安装和更新的开源版，oil 只识别、不安装也不移除。只认这里列出的名字，不看目录返回的字段。
 const EXTERNAL_FREE = { 'oil-video': 'npx skills add oil-oil/oil-video' };
 
 // store.md 规定了字段，但尚未规定目录的 JSON 外层和免费/付费字段的形状。
@@ -22,13 +22,7 @@ export function normalizeCatalog(data) {
       const name = typeof variant === 'string' ? variant : variant.skill;
       if (!isSkillName(name) || names.has(name)) throw invalid(t('catalogInvalidSkill'));
       names.add(name);
-      const installCmd = type === 'free'
-        ? safeInstall(typeof variant === 'object' ? variant.install : undefined)
-          || safeInstall(Array.isArray(product.products) ? product.products.find((p) => p?.skill === name)?.install : undefined)
-          || EXTERNAL_FREE[name]
-          || null
-        : null;
-      item[type] = installCmd ? { skill: name, install: installCmd } : { skill: name };
+      item[type] = type === 'free' && EXTERNAL_FREE[name] ? { skill: name, install: EXTERNAL_FREE[name] } : { skill: name };
     }
     const rawIncluded = product.included ?? [];
     if (!Array.isArray(rawIncluded)) throw invalid(t('catalogInvalidSkill'));
@@ -90,7 +84,8 @@ export function apiBase(env = process.env, skill = null, site = null) {
   if (site === 'video') raw = env.OIL_VIDEO_API || VIDEO_API;
   else if (site === 'ui') raw = env.OIL_API || DEFAULT_API;
   else if (site !== null && site !== undefined) throw new CliError(t('unknownSite', { site }), 2, 'usage');
-  else if (skill && VIDEO_SKILLS.has(skill)) raw = env.OIL_VIDEO_API || env.OIL_API || VIDEO_API;
+  // OIL_API 是 Oil UI 的地址，不能让它把 Video 的安装带到另一个商店。
+  else if (skill && VIDEO_SKILLS.has(skill)) raw = env.OIL_VIDEO_API || VIDEO_API;
   else raw = env.OIL_API || DEFAULT_API;
   let url;
   try {
