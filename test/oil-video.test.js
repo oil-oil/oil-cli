@@ -3,14 +3,19 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, writeFile, readFile, rm, lstat, stat, access, readdir, rename } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { mkdtemp, mkdir, writeFile, readFile, rm, lstat, stat, access, readdir, rename, symlink } from 'node:fs/promises';
+import { execFileSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { pack, fixture, TOKEN, INACTIVE, EMAIL } from './fixture.js';
 import { run } from '../src/cli.js';
 import { apiBase } from '../src/client.js';
 import { configPath, saveAuth, readAuth } from '../src/config.js';
 import { replaceAll } from '../src/install.js';
+import { retryLocked } from '../src/platform.js';
+
+// Windows 用 USERPROFILE 和 APPDATA，macOS / Linux 用 HOME 和 XDG_CONFIG_HOME；都要指向临时目录，
+// 否则 Windows 上会读写真实用户目录。
+const isolatedHome = (dir) => ({ HOME: dir, USERPROFILE: dir, XDG_CONFIG_HOME: path.join(dir, 'cfg'), APPDATA: path.join(dir, 'cfg'), CODEX_HOME: '' });
 
 async function buildSingleDirVideoPro(dir, version, marker = `v${version}`) {
   const src = path.join(dir, `src-${version}`);
@@ -102,7 +107,7 @@ async function createVideoMock(t, releasesByVersion, { latest = '9.0.0', entitle
 }
 
 async function runIsolated(argv, envOverrides = {}, runtime = {}) {
-  const keys = ['HOME', 'XDG_CONFIG_HOME', 'OIL_API', 'OIL_VIDEO_API', 'OIL_TOKEN', 'OIL_VIDEO_TOKEN', 'CI'];
+  const keys = ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA', 'CODEX_HOME', 'OIL_API', 'OIL_VIDEO_API', 'OIL_TOKEN', 'OIL_VIDEO_TOKEN', 'CI'];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   for (const k of keys) {
     if (Object.hasOwn(envOverrides, k)) {
@@ -157,7 +162,7 @@ test('single-directory oil-video-pro: native install, status, update, update --p
   await mkdir(path.dirname(userStyle), { recursive: true });
   await writeFile(userStyle, '# User custom style\n');
 
-  const env = { HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'cfg'), OIL_VIDEO_API: video.base, OIL_VIDEO_TOKEN: TOKEN };
+  const env = { ...isolatedHome(dir), OIL_VIDEO_API: video.base, OIL_VIDEO_TOKEN: TOKEN };
   const inst = await runIsolated(['install', 'oil-video-pro', '--yes', '--json'], env);
   assert.equal(inst.code, 0, inst.stdout + inst.stderr);
   const claudeDir = path.join(dir, '.claude', 'skills', 'oil-video-pro');
@@ -204,8 +209,7 @@ test('separate video.json: concurrent UI + Video saveAuth never lose either, cor
   const VIDEO_TOKEN = 'oil_VideoSeparate0123456789abcdefghijklmNOPQ';
   const video = await createVideoMock(t, { '9.0.0': v900 }, { entitledTokens: new Set([VIDEO_TOKEN]) });
 
-  const cfgDir = path.join(dir, 'cfg');
-  const env = { HOME: dir, XDG_CONFIG_HOME: cfgDir, OIL_API: ui.base, OIL_VIDEO_API: video.base };
+  const env = { ...isolatedHome(dir), OIL_API: ui.base, OIL_VIDEO_API: video.base };
   const uiFile = configPath(env, process.platform, ui.base);
   const videoFile = configPath(env, process.platform, video.base);
   assert.notEqual(uiFile, videoFile);
@@ -213,10 +217,9 @@ test('separate video.json: concurrent UI + Video saveAuth never lose either, cor
   assert.ok(videoFile.endsWith('video.json'));
 
   // 1. Concurrent Promise.all saveAuth for UI and Video (10 rounds) -> BOTH always survive!
-  const prevXdg = process.env.XDG_CONFIG_HOME;
-  const prevVideoApi = process.env.OIL_VIDEO_API;
-  process.env.XDG_CONFIG_HOME = cfgDir;
-  process.env.OIL_VIDEO_API = video.base;
+  const overrides = { XDG_CONFIG_HOME: env.XDG_CONFIG_HOME, APPDATA: env.APPDATA, OIL_VIDEO_API: video.base };
+  const previous = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, overrides);
   try {
     for (let i = 0; i < 10; i++) {
       await Promise.all([
@@ -227,8 +230,7 @@ test('separate video.json: concurrent UI + Video saveAuth never lose either, cor
       assert.equal((await readAuth(video.base))?.token, VIDEO_TOKEN);
     }
   } finally {
-    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
-    if (prevVideoApi === undefined) delete process.env.OIL_VIDEO_API; else process.env.OIL_VIDEO_API = prevVideoApi;
+    for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
 
   // 2. Corrupt video.json + logout --site video leaves Oil UI config.json 100% untouched!
@@ -293,7 +295,7 @@ test('Oil UI fulfillmentPending parity (exact reviewer repro) + Video explicit o
   t.after(() => rm(dir, { recursive: true, force: true }));
   const v900 = await buildSingleDirVideoPro(dir, '9.0.0');
   const video = await createVideoMock(t, { '9.0.0': v900 }, { entitledTokens: new Set() });
-  const env = { HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'cfg'), OIL_VIDEO_API: video.base, OIL_VIDEO_TOKEN: INACTIVE };
+  const env = { ...isolatedHome(dir), OIL_VIDEO_API: video.base, OIL_VIDEO_TOKEN: INACTIVE };
   let now = 1_000_000;
   const delays = [];
   const fakeClock = { now: () => now, sleep: async (ms) => { delays.push(ms); now += ms; } };
@@ -328,7 +330,7 @@ async function installedVideo(t, { targets = ['agents'] } = {}) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const releases = { '9.0.0': await buildSingleDirVideoPro(dir, '9.0.0', 'BUILD_900'), '9.0.1': await buildSingleDirVideoPro(dir, '9.0.1', 'BUILD_901') };
   const video = await createVideoMock(t, releases);
-  const env = { HOME: dir, USERPROFILE: dir, XDG_CONFIG_HOME: path.join(dir, 'cfg'), OIL_VIDEO_API: video.base, OIL_VIDEO_TOKEN: TOKEN };
+  const env = { ...isolatedHome(dir), OIL_VIDEO_API: video.base, OIL_VIDEO_TOKEN: TOKEN };
   const oil = async (...argv) => {
     const result = await runIsolated([...argv, '--json'], env);
     return { ...result, data: JSON.parse(result.stdout.trim().split('\n').at(-1)) };
@@ -483,4 +485,60 @@ test('Video: a full disk is reported as a full disk; without preserve the messag
   calls = 0;
   await assert.rejects(replaceAll([action], { names: ['oil-video-pro'], renameFile }), { error: 'replace', details: {} });
   assert.match(await readFile(path.join(x.pro, 'SKILL.md'), 'utf8'), /BUILD_900/);
+});
+
+test('Video: a directory link inside the install is backed up as a link, and its target is left alone', async (t) => {
+  const x = await installedVideo(t);
+  assert.equal((await x.install()).code, 0);
+  const outside = path.join(x.dir, 'my-assets');
+  await mkdir(outside);
+  await writeFile(path.join(outside, 'logo.txt'), 'logo');
+  await symlink(outside, path.join(x.pro, 'kit', 'assets'), 'junction');
+  await writeFile(path.join(x.pro, 'notes.txt'), 'mine');
+  x.video.state.latest = '9.0.1';
+  const updated = await x.oil('update', 'oil-video-pro', '--yes');
+  assert.equal(updated.code, 0, updated.stdout);
+  const [backup] = await x.backups();
+  assert.ok((await lstat(path.join(backup, 'kit', 'assets'))).isSymbolicLink());
+  assert.equal(await readFile(path.join(backup, 'kit', 'assets', 'logo.txt'), 'utf8'), 'logo');
+  assert.equal(await readFile(path.join(backup, 'notes.txt'), 'utf8'), 'mine');
+  assert.match(await readFile(path.join(backup, 'kit', 'oil.mjs'), 'utf8'), /BUILD_900/);
+  assert.equal(await readFile(path.join(outside, 'logo.txt'), 'utf8'), 'logo');
+  // 符号链接（SYMLINKD）需要管理员或开发者模式，普通用户只能建 junction；CI 是管理员，所以直接查类型。
+  if (process.platform === 'win32') assert.match(execFileSync('cmd.exe', ['/d', '/c', 'dir', '/AL', path.join(backup, 'kit')], { encoding: 'utf8' }), /<JUNCTION>\s+assets/);
+});
+
+test('Video: on Windows an install in use is left intact with a clear message, and updates once released', { skip: process.platform !== 'win32' }, async (t) => {
+  const x = await installedVideo(t);
+  assert.equal((await x.install()).code, 0);
+  x.video.state.latest = '9.0.1';
+  const child = spawn(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 1000)'], { cwd: path.join(x.pro, 'kit'), stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = new Promise((resolve) => child.on('exit', resolve));
+  try {
+    await new Promise((resolve) => child.stdout.once('data', resolve));
+    const busy = await x.oil('update', 'oil-video-pro', '--yes');
+    assert.equal(busy.code, 1, busy.stdout);
+    assert.equal(busy.data.error, 'replace');
+    assert.ok(['EPERM', 'EACCES', 'EBUSY'].includes(busy.data.cause_code), busy.stdout);
+    assert.match(await readFile(path.join(x.pro, 'SKILL.md'), 'utf8'), /BUILD_900/);
+    assert.ok(!(await readdir(x.skills)).some((name) => name.startsWith('.oil-stage-')));
+  } finally { child.kill(); await exited; }
+  assert.equal((await x.oil('update', 'oil-video-pro', '--yes')).code, 0);
+  assert.match(await readFile(path.join(x.pro, 'SKILL.md'), 'utf8'), /BUILD_901/);
+});
+
+test('retryLocked waits out a short Windows lock, gives up on a lasting one, and never retries elsewhere', async () => {
+  const locked = (failures, code = 'EPERM') => { let calls = 0; return { run: async () => { if (++calls <= failures) throw Object.assign(new Error('locked'), { code }); return 'moved'; }, calls: () => calls }; };
+  const waits = [], sleep = async (ms) => { waits.push(ms); };
+  const brief = locked(2);
+  assert.equal(await retryLocked(brief.run, 'win32', sleep), 'moved');
+  assert.deepEqual([brief.calls(), waits.length], [3, 2]);
+  const lasting = locked(Infinity, 'EBUSY');
+  await assert.rejects(retryLocked(lasting.run, 'win32', sleep), { code: 'EBUSY' });
+  assert.equal(lasting.calls(), 6);
+  for (const [platform, code] of [['darwin', 'EPERM'], ['linux', 'EBUSY'], ['win32', 'ENOSPC']]) {
+    const other = locked(1, code);
+    await assert.rejects(retryLocked(other.run, platform, sleep), { code });
+    assert.equal(other.calls(), 1);
+  }
 });

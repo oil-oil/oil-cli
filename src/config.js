@@ -3,7 +3,7 @@ import path from 'node:path';
 import { mkdir, readFile, rename, rm, open } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { CliError } from './io.js';
-import { pathsFor, userHome, restrictPermissions } from './platform.js';
+import { pathsFor, userHome, restrictPermissions, retryLocked } from './platform.js';
 
 const VIDEO_ORIGIN = 'https://video.oiloil.org';
 const origin = (value) => { try { return new URL(value).origin; } catch { return null; } };
@@ -120,7 +120,8 @@ async function saveConfig(data, api = null) {
     await handle.close();
     handle = undefined;
     await restrictPermissions(temp);
-    await rename(temp, file);
+    if (api && isVideoApi(api)) await retryLocked(() => rename(temp, file));
+    else await rename(temp, file);
   } catch {
     throw new CliError(t('configWrite'), 1, 'config_write');
   } finally {

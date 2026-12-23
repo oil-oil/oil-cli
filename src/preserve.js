@@ -1,10 +1,10 @@
 import { t } from './i18n.js';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { CliError } from './io.js';
 import { discoveryRoots, inspectSkill, uniqueDirectories } from './skills.js';
-import { userHome } from './platform.js';
+import { userHome, retryLocked } from './platform.js';
 
 // 仅用于 Oil Video。用户会改官方风格，也会往安装目录里放东西，更新前要能认出来并留一份。
 const MANIFEST = '.oil-manifest.json';
@@ -47,6 +47,29 @@ export async function localChanges(directory) {
   return files.length ? { known: true, files } : null;
 }
 
+async function linksIn(directory, prefix = '') {
+  const found = [];
+  for (const entry of await readdir(path.join(directory, prefix), { withFileTypes: true })) {
+    const relative = path.join(prefix, entry.name);
+    if (entry.isSymbolicLink()) found.push(relative);
+    else if (entry.isDirectory()) found.push(...await linksIn(directory, relative));
+  }
+  return found;
+}
+
+// Windows 上 fs.cp 会把 junction 改建成符号链接，普通用户没有这个权限，备份会一直失败；这里按 junction 重建。
+async function copyDirectory(from, to) {
+  if (process.platform !== 'win32') return await cp(from, to, { recursive: true, verbatimSymlinks: true });
+  const links = await linksIn(from);
+  await cp(from, to, { recursive: true, filter: async (file) => !(await lstat(file)).isSymbolicLink() });
+  for (const relative of links) {
+    const target = await readlink(path.join(from, relative));
+    const info = await stat(path.join(from, relative)).catch(() => null);
+    const isFile = info ? !info.isDirectory() : !path.isAbsolute(target);
+    await symlink(target, path.join(to, relative), isFile ? 'file' : path.isAbsolute(target) ? 'junction' : 'dir');
+  }
+}
+
 // 整份复制，不移动：复制完成前原安装一直可用，中途失败也只需删掉没写完的备份。
 export async function backupChanged({ path: directory, previousName, previousVersion }) {
   let backup;
@@ -55,7 +78,7 @@ export async function backupChanged({ path: directory, previousName, previousVer
     if (!changes) return [];
     await mkdir(backupRoot(), { recursive: true });
     backup = await mkdtemp(path.join(backupRoot(), `${previousName}-${previousVersion || 'unknown'}-${new Date().toISOString().slice(0, 10)}-`));
-    await cp(directory, backup, { recursive: true, verbatimSymlinks: true });
+    await copyDirectory(directory, backup);
     return [t(changes.known ? 'backedUp' : 'backedUpUnknown', { path: directory, backup, count: changes.files.length, files: changes.files.slice(0, 5).join(', ') })];
   } catch {
     if (backup) await rm(backup, { recursive: true, force: true }).catch(() => {});
@@ -84,7 +107,7 @@ export async function findInterrupted(name, roots = discoveryRoots(), folder = n
 
 export async function restoreInterrupted(items) {
   for (const item of items) {
-    try { await rename(item.old, item.path); }
+    try { await retryLocked(() => rename(item.old, item.path)); }
     catch { throw new CliError(t('rollbackFailed'), 1, 'rollback_failed', { recovery_paths: [item.old] }); }
     await rm(item.stage, { recursive: true, force: true }).catch(() => {});
   }

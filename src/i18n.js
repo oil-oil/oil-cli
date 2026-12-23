@@ -195,6 +195,7 @@ export const dictionary = {
   changed: ['原目录已变化，请重试：{path}', 'The original directory changed. Please retry: {path}'],
   rollbackFailed: ['替换失败，部分目录无法自动还原，请从备份恢复。', 'Replacement failed. Some directories could not be restored; recover them from the backups.'],
   replaceFailed: ['替换失败，原目录已还原，请检查目录权限。', 'Replacement failed. Original directories restored; check directory permissions.'],
+  replaceLocked: ['替换失败，原目录已还原。可能有程序正在使用这个目录，请关掉预览、终端或编辑器后重试；仍然不行再检查目录权限。', 'Replacement failed and the original directories were restored. A program may be using the directory: close previews, terminals or editors and retry, then check directory permissions.'],
   replaceNoSpace: ['磁盘空间不足，替换失败，原目录已还原。请清理空间后重试。', 'Not enough disk space. Replacement failed and the original directories were restored. Free up space and retry.'],
   cleanupWarning: ['临时目录未清理：{path}', 'Temporary directory could not be removed: {path}'],
   invalidBrowser: ['浏览器链接无效，请重试。', 'Invalid browser link. Please retry.'],

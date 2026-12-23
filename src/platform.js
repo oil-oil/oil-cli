@@ -2,6 +2,7 @@ import path from 'node:path';
 import { homedir } from 'node:os';
 import { chmod } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const pathsFor = (platform = process.platform) => platform === 'win32' ? path.win32 : path.posix;
 export const userHome = (env = process.env, platform = process.platform) =>
@@ -35,6 +36,17 @@ export const sameDirectory = (a, b) => directoryKey(a) === directoryKey(b);
 // Windows chmod 不能表达 owner/group/others；凭据权限继承 APPDATA 的 ACL。
 export async function restrictPermissions(file, platform = process.platform, changeMode = chmod) {
   if (platform !== 'win32') await changeMode(file, 0o600);
+}
+
+// Windows 上杀毒软件、索引或另一个 oil 进程短暂打开文件时，改名会被拒绝；稍等再试，最多约 1.5 秒。
+export const isLocked = (error, platform = process.platform) => platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(error?.code);
+export async function retryLocked(operation, platform = process.platform, sleep = delay) {
+  for (const ms of [50, 100, 200, 400, 800]) {
+    try { return await operation(); }
+    catch (error) { if (!isLocked(error, platform)) throw error; }
+    await sleep(ms);
+  }
+  return await operation();
 }
 
 export function tarInvocation(archive, destination, platform = process.platform, env = process.env) {

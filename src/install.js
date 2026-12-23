@@ -11,7 +11,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { CliError } from './io.js';
 import { inspectSkill, isDevelopmentDirectory, isLinkedInstallation, logicalDirectory } from './skills.js';
-import { tarInvocation, directoryKey } from './platform.js';
+import { tarInvocation, directoryKey, isLocked, retryLocked } from './platform.js';
 import { writeManifest, backupChanged } from './preserve.js';
 
 const exec = promisify(execFile);
@@ -256,6 +256,7 @@ async function exists(file) {
 // renameFile、linkDirectory 可供测试注入真实的中途失败；CLI 使用系统调用。
 const systemLink = (target, directory) => symlink(target, directory, process.platform === 'win32' ? 'junction' : 'dir');
 export async function replaceAll(actions, { renameFile = rename, linkDirectory = systemLink, signal, names = [], preserve = false } = {}) {
+  const moveFile = preserve ? (from, to) => retryLocked(() => renameFile(from, to)) : renameFile;
   // 在暂存前检查整批目标；在每次 rename 前再检查，防止下载期间变成开发目录。
   const protect = async (action) => {
     const directory = action.path;
@@ -297,12 +298,12 @@ export async function replaceAll(actions, { renameFile = rename, linkDirectory =
       if (info && (!current || current.name !== transaction.previousName)) throw new CliError(t('occupied', { path: transaction.path }), 1, 'occupied');
       if (!info && transaction.previousName) throw new CliError(t('changed', { path: transaction.path }), 1, 'changed');
       if (info) {
-        await renameFile(transaction.path, transaction.backup);
+        await moveFile(transaction.path, transaction.backup);
         transaction.movedOld = true;
       }
       if (transaction.source) {
         transaction.incomingInfo = await lstat(transaction.incoming);
-        await renameFile(transaction.incoming, transaction.path);
+        await moveFile(transaction.incoming, transaction.path);
         transaction.movedNew = true;
       } else if (transaction.link) {
         await linkDirectory(path.resolve(transaction.link), transaction.path);
@@ -321,7 +322,7 @@ export async function replaceAll(actions, { renameFile = rename, linkDirectory =
           await rm(transaction.path, { recursive: true, force: true });
         }
         if (transaction.movedOld && await exists(transaction.path)) throw new Error('destination occupied');
-        if (transaction.movedOld) await renameFile(transaction.backup, transaction.path);
+        if (transaction.movedOld) await moveFile(transaction.backup, transaction.path);
       } catch { recovery.push(transaction.movedOld ? transaction.backup : transaction.path); }
     }
     if (recovery.length) {
@@ -329,6 +330,7 @@ export async function replaceAll(actions, { renameFile = rename, linkDirectory =
     }
     if (error instanceof CliError) throw error;
     if (preserve && ['ENOSPC', 'EDQUOT'].includes(error.code)) throw new CliError(t('replaceNoSpace'), 1, 'replace', { cause_code: error.code });
+    if (preserve && isLocked(error)) throw new CliError(t('replaceLocked'), 1, 'replace', { cause_code: error.code });
     throw new CliError(t('replaceFailed'), 1, 'replace');
   } finally {
     for (const stage of staging) {
