@@ -3,15 +3,37 @@ import path from 'node:path';
 import { mkdir, readFile, rename, rm, open } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { CliError } from './io.js';
-import { pathsFor, userHome, restrictPermissions } from './platform.js';
+import { pathsFor, userHome, restrictPermissions, retryLocked } from './platform.js';
 
-export function configPath(env = process.env, platform = process.platform) {
+const VIDEO_ORIGIN = 'https://video.oiloil.org';
+const origin = (value) => { try { return new URL(value).origin; } catch { return null; } };
+
+export function isVideoApi(api, env = process.env) {
+  const target = origin(api);
+  const video = origin(env.OIL_VIDEO_API || VIDEO_ORIGIN);
+  return Boolean(target && video && target === video);
+}
+
+// Oil Video 使用独立文件 video.json，不触碰 Oil UI 的 config.json。
+export function configPath(env = process.env, platform = process.platform, api = null) {
   const paths = pathsFor(platform);
+  const filename = api && isVideoApi(api, env) ? 'video.json' : 'config.json';
   if (platform === 'win32') {
     if (!env.APPDATA) throw new CliError(t('missingAppdata'));
-    return paths.join(env.APPDATA, 'oil', 'config.json');
+    return paths.join(env.APPDATA, 'oil', filename);
   }
-  return paths.join(env.XDG_CONFIG_HOME || paths.join(userHome(env, platform), '.config'), 'oil', 'config.json');
+  return paths.join(env.XDG_CONFIG_HOME || paths.join(userHome(env, platform), '.config'), 'oil', filename);
+}
+
+export function tokenEnvFor(api, env = process.env) {
+  if (isVideoApi(api, env)) {
+    if (env.OIL_VIDEO_TOKEN) return { envName: 'OIL_VIDEO_TOKEN', token: env.OIL_VIDEO_TOKEN, isVideo: true };
+    if (env.OIL_API && origin(env.OIL_API) === origin(api) && env.OIL_TOKEN) {
+      return { envName: 'OIL_TOKEN', token: env.OIL_TOKEN, isVideo: true };
+    }
+    return { envName: 'OIL_VIDEO_TOKEN', token: null, isVideo: true };
+  }
+  return { envName: 'OIL_TOKEN', token: env.OIL_TOKEN || null, isVideo: false };
 }
 
 export function isPendingDevice(device) {
@@ -30,9 +52,9 @@ export function isPendingCheckout(checkout) {
   } catch { return false; }
 }
 
-async function readConfig() {
+async function readConfig(api = null) {
   try {
-    const file = configPath();
+    const file = configPath(process.env, process.platform, api);
     const data = JSON.parse(await readFile(file, 'utf8'));
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('invalid config');
     const hasAuth = data.token !== undefined || data.email !== undefined;
@@ -49,20 +71,19 @@ async function readConfig() {
   }
 }
 
-const origin = (value) => { try { return new URL(value).origin; } catch { return null; } };
-
 // 保存的令牌只发给签发它的服务器：OIL_API 指向别处时当作没有登录。
-// 旧配置没有记录服务器，视为默认的 ui.oiloil.org。OIL_TOKEN 是用户显式提供的，不受限制。
+// 旧配置没有记录服务器，视为默认的 ui.oiloil.org。Video 环境变量使用 OIL_VIDEO_TOKEN，不接收 Oil UI 的 OIL_TOKEN。
 export async function readAuth(api) {
-  if (process.env.OIL_TOKEN) return { token: process.env.OIL_TOKEN, email: null };
-  const data = await readConfig();
+  const envToken = tokenEnvFor(api).token;
+  if (envToken) return { token: envToken, email: null };
+  const data = await readConfig(api);
   if (!data?.token) return null;
   if (origin(data.api || 'https://ui.oiloil.org') !== origin(api)) return null;
   return { token: data.token, email: data.email };
 }
 
 export async function readPendingDevice(api) {
-  const device = (await readConfig())?.pending_device;
+  const device = (await readConfig(api))?.pending_device;
   const current = origin(api);
   // 旧记录没有 api，可从授权地址判断来源；无法确认时不领取旧设备密钥。
   return device && current && origin(device.api || device.verification_uri) === current
@@ -71,24 +92,24 @@ export async function readPendingDevice(api) {
 
 // 会话只能由创建它的令牌向同一服务器查询；不把环境令牌写进配置。
 export async function readPendingCheckout(skill, token, api) {
-  const checkout = (await readConfig())?.pending_checkout;
+  const checkout = (await readConfig(api))?.pending_checkout;
   return checkout?.skill === skill && checkout.token_hash === tokenHash(token) && origin(checkout.api) === origin(api) ? checkout : null;
 }
 
 export async function savePendingCheckout(checkout, token, api) {
-  return await saveConfig({ ...await readConfig(), pending_checkout: { ...checkout, api, token_hash: tokenHash(token) } });
+  return await saveConfig({ ...await readConfig(api), pending_checkout: { ...checkout, api, token_hash: tokenHash(token) } }, api);
 }
 
-export async function clearPendingCheckout(id) {
-  const data = await readConfig();
+export async function clearPendingCheckout(id, api = null) {
+  const data = await readConfig(api);
   if (data?.pending_checkout?.id !== id) return;
   delete data.pending_checkout;
-  if (data.token || data.pending_device) await saveConfig(data);
-  else await logout();
+  if (data.token || data.pending_device) await saveConfig(data, api);
+  else await logout(api);
 }
 
-async function saveConfig(data) {
-  const file = configPath();
+async function saveConfig(data, api = null) {
+  const file = configPath(process.env, process.platform, api);
   const temp = `${file}.${randomUUID()}.tmp`;
   let handle;
   try {
@@ -99,7 +120,8 @@ async function saveConfig(data) {
     await handle.close();
     handle = undefined;
     await restrictPermissions(temp);
-    await rename(temp, file);
+    if (api && isVideoApi(api)) await retryLocked(() => rename(temp, file));
+    else await rename(temp, file);
   } catch {
     throw new CliError(t('configWrite'), 1, 'config_write');
   } finally {
@@ -114,25 +136,26 @@ export async function saveAuth(token, email, api) {
   let pending;
   // 显式令牌登录仍能修复坏配置；同一令牌重新登录时保留付款进度。
   try {
-    const checkout = (await readConfig())?.pending_checkout;
+    const checkout = (await readConfig(api))?.pending_checkout;
     if (checkout && checkout.token_hash === tokenHash(token) && origin(checkout.api) === origin(api)) pending = checkout;
   } catch (error) { if (!(error instanceof CliError) || error.error !== 'config_read') throw error; }
-  return await saveConfig({ token, email, api, ...(pending ? { pending_checkout: pending } : {}) });
+  return await saveConfig({ token, email, api, ...(pending ? { pending_checkout: pending } : {}) }, api);
 }
 
 export async function savePendingDevice(device) {
-  return await saveConfig({ ...await readConfig(), pending_device: device });
+  const api = device.api || device.verification_uri;
+  return await saveConfig({ ...await readConfig(api), pending_device: device }, api);
 }
 
-export async function clearPendingDevice() {
-  const data = await readConfig();
+export async function clearPendingDevice(api = null) {
+  const data = await readConfig(api);
   if (!data?.pending_device) return;
   delete data.pending_device;
-  if (data.token || data.pending_checkout) await saveConfig(data);
-  else await logout();
+  if (data.token || data.pending_checkout) await saveConfig(data, api);
+  else await logout(api);
 }
 
-export async function logout() {
-  try { await rm(configPath(), { force: true }); }
+export async function logout(api = null) {
+  try { await rm(configPath(process.env, process.platform, api), { force: true }); }
   catch { throw new CliError(t('configDelete'), 1, 'config_write'); }
 }

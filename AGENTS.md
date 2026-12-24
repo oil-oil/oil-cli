@@ -11,6 +11,7 @@
 | [`src/client.js`](src/client.js) | 商店 API 客户端、商品目录与版本结构校验、`OIL_API` HTTPS/本机地址校验、下载 302 跳转逐跳校验、`OIL_DOWNLOAD_TIMEOUT` 超时控制及 401/402 错误映射 |
 | [`src/skills.js`](src/skills.js) | `SKILL.md` frontmatter 解析、各 Agent 用户级/项目级目录发现、软链接与 `.git` 开发目录识别、单机主安装与跨 Agent 链接共享、开源版清理候选与多副本检测 |
 | [`src/install.js`](src/install.js) | 安装包流式下载、SHA256 与版本头校验、`tar.gz` 解压前流式安全预检（拒绝路径穿越、硬/软链接、Windows 非法文件名与大小写碰撞）、多目标暂存与整批事务替换/回滚 |
+| [`src/preserve.js`](src/preserve.js) | 仅 Oil Video：安装清单、替换前备份用户改过的旧目录、恢复被强制中断的安装 |
 | [`src/auth.js`](src/auth.js) | 设备码授权轮询、跨轮次待领取设备码恢复、`--token`/`OIL_TOKEN` 登录与 `CI` 环境约束 |
 | [`src/purchase.js`](src/purchase.js) | 付费购买会话创建、轮询解锁、跨轮次未完成会话恢复及商店购买前提醒（`notice`）透传 |
 | [`src/config.js`](src/config.js) | `config.json` 原子读写、权限保护（POSIX `0600` / Windows 继承 `APPDATA` ACL）及按 API origin 与 token hash 隔离凭据和待恢复记录 |
@@ -35,6 +36,12 @@
 
 - **客户端与服务端双向兼容**：新 CLI 必须兼容旧服务端，旧 CLI 必须兼容新服务端（新增接口字段、目录可选字段或未发布附属版本时均需平稳处理，不因缺省或未知扩展字段崩溃）。
 - **`--json` 输出只增不改**：`--json`（含登录与付款等待的 JSON Lines）只允许新增可选字段，禁止删除或重命名已有字段、改变字段类型或改动退出码语义（`0` 成功、`1` 运行错误、`2` 参数/用法错误、`3` 需登录或完成购买）。
+
+## Oil Video 与 Oil UI 的隔离
+
+- Oil UI 的安装、更新、扫描、输出必须与 `64dce55` 一致。Oil Video 专有逻辑都由 `ctx.video` 或 `replaceAll` 的 `preserve` 开关控制，不要改到公共路径上。
+- Oil Video 只使用 `OIL_VIDEO_API`、`OIL_VIDEO_TOKEN` 和 `video.json`，不读取 `OIL_API`。
+- 免费版 `oil-video` 由 `npx skills` 管理，oil 只识别，不更新也不移除。
 
 ## 附属 Skill（`included`）行为约定
 
